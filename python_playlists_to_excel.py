@@ -43,7 +43,7 @@ PYTHON_WORDS = [
 ALL = "--all" in sys.argv
 
 QUIET = {"quiet": True, "no_warnings": True, "extract_flat": True,
-         "skip_download": True, "ignoreerrors": True}
+        "skip_download": True, "ignoreerrors": True}
 
 
 def is_python(title: str) -> bool:
