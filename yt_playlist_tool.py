@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MMA Playlist Tool - extract links or download videos from YouTube channels, playlists
+YT Playlist Tool - extract links or download videos from YouTube channels, playlists
 or a YouTube-wide search, filtered by topic, keywords and duration.
 
 Setup (Linux, inside a venv):
@@ -90,6 +90,8 @@ class Settings:
     exclude: list[str] = field(default_factory=lambda: ["shorts", "live stream", "livestream"])
     match_on: str = "both"            # playlist | video | both
     search_desc: bool = False         # also match keywords in video descriptions (slow)
+    language: str = "both"            # ar | en | both
+    precise_lang: bool = False        # ask YouTube for each video's language (slower)
     channel_videos: bool = False      # also scan each channel's Videos tab
     search_query: str = ""            # YouTube-wide search (used when no sources, or always if set)
     search_count: int = 50
@@ -156,6 +158,37 @@ def matches(text: str, pats: list[re.Pattern]) -> bool:
     return any(p.search(t) for p in pats)
 
 
+LANG_LABELS = {"ar": "عربي", "en": "إنجليزي", "other": "أخرى", "": "غير محدد"}
+_AR_CHARS = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+_LATIN_CHARS = re.compile(r"[A-Za-z]")
+_OTHER_SCRIPTS = re.compile(r"[\u0400-\u04FF\u0900-\u0DFF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]")
+_AR_HINTS = re.compile(r"\b(in arabic|arabic)\b|بالعربي|بالعربية|عربي|شرح", re.I)
+
+
+def lang_from_title(title: str) -> str:
+    """Guess ar / en / other from the title's script. Returns '' if there is no text."""
+    t = title or ""
+    if _AR_CHARS.search(t) or _AR_HINTS.search(t):
+        return "ar"            # e.g. "Learn Python in Arabic #001" is an Arabic lesson
+    if _OTHER_SCRIPTS.search(t):
+        return "other"
+    if _LATIN_CHARS.search(t):
+        return "en"
+    return ""
+
+
+def lang_from_code(code: str | None) -> str:
+    """Map YouTube's language code (ar, ar-SA, en-US, ...) to ar / en / other."""
+    c = (code or "").lower()
+    if not c:
+        return ""
+    if c.startswith("ar"):
+        return "ar"
+    if c.startswith("en"):
+        return "en"
+    return "other"
+
+
 def classify_source(src: str) -> tuple[str, str]:
     """Return (kind, value): search_all | search_url | playlist | video | channel | unknown."""
     from urllib.parse import parse_qs, unquote_plus, urlparse
@@ -201,7 +234,8 @@ class Row:
     video_id: str
     duration: int | None
     index: int
-    matched_in: str = ""          # title | description | playlist | search
+    matched_in: str = ""          # title | description | playlist | search | link
+    lang: str = ""                # ar | en | other | ""
 
     @property
     def url(self) -> str:
@@ -261,13 +295,24 @@ class Engine:
 
     def details(self, vid: str) -> dict:
         """Description + duration for one video (cached on disk)."""
-        if vid not in self.cache:
+        if vid not in self.cache or "lang" not in self.cache[vid]:
             info = self._full(vid)
             self.cache[vid] = {"desc": info.get("description") or "",
-                               "dur": info.get("duration")}
+                               "dur": info.get("duration"),
+                               "lang": info.get("language") or ""}
             if len(self.cache) % 20 == 0:
                 self._save_cache()
         return self.cache[vid]
+
+    def video_lang(self, vid: str, title: str) -> str:
+        """YouTube's own language field when known (precise mode or already cached),
+        otherwise a guess from the title."""
+        cached = self.cache.get(vid)
+        if self.s.precise_lang or (cached and cached.get("lang")):
+            code = self.details(vid).get("lang")
+            if lang_from_code(code):
+                return lang_from_code(code)
+        return lang_from_title(title)
 
     def duration_ok(self, dur) -> bool:
         if not dur:
@@ -366,6 +411,10 @@ class Engine:
         use_desc = self.s.search_desc and self.s.match_on in ("video", "both")
         if use_desc:
             self.log("Description search is on: each candidate video is opened (slower).")
+        if self.s.language != "both":
+            self.log(f"Language: only {LANG_LABELS[self.s.language]} videos"
+                     + (" (checking each video with YouTube)" if self.s.precise_lang
+                        else " (detected from titles)"))
 
         try:
             for g in self.groups():
@@ -427,9 +476,13 @@ class Engine:
                         if not self.duration_ok(dur):
                             continue
 
+                    lang = self.video_lang(vid, title)
+                    if self.s.language in ("ar", "en") and lang != self.s.language:
+                        continue
+
                     seen_videos.add(vid)
                     ch = g.channel or e.get("channel") or e.get("uploader") or ""
-                    rows.append(Row(ch, g.title, title, vid, dur, i, how))
+                    rows.append(Row(ch, g.title, title, vid, dur, i, how, lang))
                     kept += 1
                     if self.s.max_per_playlist and kept >= self.s.max_per_playlist:
                         break
@@ -452,7 +505,7 @@ class Engine:
         files.append(txt)
 
         head = ["#", "اسم القناة", "قائمة التشغيل / المصدر", "عنوان الفيديو", "المدة",
-                "سبب المطابقة", "رابط الفيديو"]
+                "اللغة", "سبب المطابقة", "رابط الفيديو"]
         if HAS_XLSX:
             path = out / f"videos_{stamp}.xlsx"
             wb = Workbook()
@@ -465,11 +518,11 @@ class Engine:
                 c.alignment = Alignment(horizontal="center")
             for n, r in enumerate(rows, 1):
                 ws.append([n, r.channel, r.playlist, r.title, fmt_dur(r.duration),
-                           r.matched_in, r.url])
-                cell = ws.cell(row=n + 1, column=7)
+                           LANG_LABELS.get(r.lang, r.lang), r.matched_in, r.url])
+                cell = ws.cell(row=n + 1, column=8)
                 cell.hyperlink = r.url
                 cell.font = Font(color="0563C1", underline="single")
-            for col, w in zip("ABCDEFG", (7, 22, 40, 70, 10, 14, 45)):
+            for col, w in zip("ABCDEFGH", (7, 22, 40, 70, 10, 10, 14, 45)):
                 ws.column_dimensions[col].width = w
             ws.freeze_panes = "A2"
             ws.auto_filter.ref = ws.dimensions
@@ -481,6 +534,12 @@ class Engine:
                 counts[(r.channel, r.playlist)] = counts.get((r.channel, r.playlist), 0) + 1
             for (ch, pl), n in counts.items():
                 summary.append([ch, pl, n])
+            summary.append([])
+            summary.append(["اللغة", "", "عدد الفيديوهات"])
+            for code in ("ar", "en", "other", ""):
+                n_lang = sum(1 for r in rows if r.lang == code)
+                if n_lang:
+                    summary.append([LANG_LABELS[code], "", n_lang])
             for col, w in zip("ABC", (22, 50, 15)):
                 summary.column_dimensions[col].width = w
             wb.save(path)
@@ -491,7 +550,7 @@ class Engine:
                 w.writerow(head)
                 for n, r in enumerate(rows, 1):
                     w.writerow([n, r.channel, r.playlist, r.title, fmt_dur(r.duration),
-                                r.matched_in, r.url])
+                                LANG_LABELS.get(r.lang, r.lang), r.matched_in, r.url])
         files.append(path)
         for p in files:
             self.log(f"Saved: {p}")
@@ -574,7 +633,7 @@ def run_gui():
 
     s = Settings.load()
     root = tk.Tk()
-    root.title("MMA Playlist Tool")
+    root.title("YT Playlist Tool")
     root.geometry("1060x880")
     logq: queue.Queue = queue.Queue()
     stop = threading.Event()
@@ -744,6 +803,16 @@ def run_gui():
     ttk.Checkbutton(f_kw, text="Also search video descriptions (slower; cached for next time)",
                     variable=v_desc).grid(row=r, column=1, sticky="w"); r += 1
 
+    row_label("Language:")
+    v_lang = tk.StringVar(value=s.language)
+    fl = ttk.Frame(f_kw)
+    fl.grid(row=r, column=1, sticky="w"); r += 1
+    for val, lab in (("ar", "Arabic"), ("en", "English"), ("both", "Both")):
+        ttk.Radiobutton(fl, text=lab, value=val, variable=v_lang).pack(side="left")
+    v_plang = tk.BooleanVar(value=s.precise_lang)
+    ttk.Checkbutton(fl, text="Precise (ask YouTube per video, slower)",
+                    variable=v_plang).pack(side="left", padx=(10, 0))
+
     row_label("Duration (minutes):")
     fd = ttk.Frame(f_kw)
     fd.grid(row=r, column=1, sticky="w"); r += 1
@@ -812,10 +881,11 @@ def run_gui():
     nb.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(6, 0))
     main.rowconfigure(3, weight=1)
     log = ScrolledText(nb, height=10, state="disabled")
-    tree = ttk.Treeview(nb, columns=("ch", "pl", "title", "dur", "how", "url"),
+    tree = ttk.Treeview(nb, columns=("ch", "pl", "title", "dur", "lang", "how", "url"),
                         show="headings")
     for col, lab, w in (("ch", "Channel", 130), ("pl", "Playlist / source", 200),
-                        ("title", "Title", 360), ("dur", "Duration", 70),
+                        ("title", "Title", 340), ("dur", "Duration", 70),
+                        ("lang", "Language", 70),
                         ("how", "Matched in", 90), ("url", "URL", 200)):
         tree.heading(col, text=lab)
         tree.column(col, width=w, anchor="w")
@@ -828,6 +898,7 @@ def run_gui():
             topics=selected_topics(), custom_topics=dict(custom),
             include=split_words(e_inc.get()), exclude=split_words(e_exc.get()),
             match_on=v_match.get(), search_desc=v_desc.get(), channel_videos=v_chvid.get(),
+            language=v_lang.get(), precise_lang=v_plang.get(),
             search_query=v_query.get().strip(), search_count=int(v_count.get() or 50),
             search_sort=v_sort.get(), min_minutes=int(v_min.get() or 0),
             max_minutes=int(v_max_min.get() or 0), mode=v_mode.get(), quality=v_q.get(),
@@ -885,6 +956,8 @@ def run_gui():
                         for row in data:
                             tree.insert("", "end", values=(row.channel, row.playlist, row.title,
                                                            fmt_dur(row.duration),
+                                                           {"ar": "Arabic", "en": "English",
+                                                            "other": "Other"}.get(row.lang, "?"),
                                                            row.matched_in, row.url))
                         nb.select(tree)
                     elif kind == "DONE":
@@ -931,6 +1004,9 @@ def run_cli(argv):
     p.add_argument("--exclude", help="comma-separated keywords to skip")
     p.add_argument("--match-on", choices=["playlist", "video", "both"])
     p.add_argument("--desc", action="store_true", help="also search video descriptions (slow)")
+    p.add_argument("--lang", choices=["ar", "en", "both"], help="video language filter")
+    p.add_argument("--precise-lang", action="store_true",
+                   help="ask YouTube for each video's language instead of guessing from the title")
     p.add_argument("--min-minutes", type=int)
     p.add_argument("--max-minutes", type=int)
     p.add_argument("--mode", choices=["links", "video", "audio"])
@@ -984,6 +1060,8 @@ def run_cli(argv):
     if a.exclude is not None: s.exclude = split_words(a.exclude)
     if a.match_on: s.match_on = a.match_on
     if a.desc: s.search_desc = True
+    if a.lang: s.language = a.lang
+    if a.precise_lang: s.precise_lang = True
     if a.min_minutes is not None: s.min_minutes = a.min_minutes
     if a.max_minutes is not None: s.max_minutes = a.max_minutes
     if a.mode: s.mode = a.mode
@@ -1001,7 +1079,7 @@ def run_cli(argv):
     if a.preview:
         for n, r in enumerate(rows, 1):
             print(f"{n:4d}. [{r.channel} / {r.playlist}] {r.title} "
-                  f"({fmt_dur(r.duration)}, {r.matched_in})  {r.url}")
+                  f"({fmt_dur(r.duration)}, {r.lang or '?'}, {r.matched_in})  {r.url}")
 
 
 if __name__ == "__main__":
